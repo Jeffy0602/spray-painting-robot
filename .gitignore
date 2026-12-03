@@ -1,0 +1,37 @@
+# Keil build products
+Output/
+*.axf
+*.hex
+*.map
+*.lnp
+*.dep
+*.crf
+*.o
+*.d
+*.lst
+*.htm
+*.sct
+*.bak
+
+# IDE/user state
+.vscode/
+*.uvguix.*
+JLinkLog.txt
+JLinkSettings.ini
+
+# Runtime calibration records
+2026*.xml
+*.prg
+
+# Archives and temporary files
+*.rar
+*.zip
+*.7z
+*.tmp
+*.log
+
+# FPGA build databases
+485_TEST10/*.db
+485_TEST10/*.cwc
+485_TEST10/*.bit
+485_TEST10/*.log
