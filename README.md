@@ -136,7 +136,6 @@ USB_to_ peripheral/
 - `calibrate_anchors.m`：锚点、比例系数和外部线长联合标定
 - `calibration_core.c`：坐标系变换和手眼矩阵辅助实现
 
-更完整的公式、寄存器映射、标定模型和误差链路见 [技术原理与实现](docs/技术原理与实现.md)。
 
 ## 使用前检查
 
