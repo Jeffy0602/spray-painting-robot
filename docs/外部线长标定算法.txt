@@ -1,0 +1,169 @@
+/* ===================================================================
+ * 由标定点反算三个拉线传感器的"外部线长"（直接位置拟合）
+ *
+ * 原理：用机器人绝对位置做参考（已用手眼 R,t 转到传感器坐标系 Qs），
+ *   直接最小化 trilat(p_ik + e_i) 与 Qs_k 的位置差，
+ *   求解 3 个未知量 e1,e2,e3（比例系数已单独修好，不在此标）。
+ *
+ * 传感器/锚点顺序（与 GD32 一致）：
+ *   p1->顶点A(-√3/2·L, 0, 0)；p2->B(0,+L/2,0)；p3->C(0,-L/2,0)，L=140
+ * =================================================================== */
+
+#include <stdio.h>
+#include <math.h>
+
+#define SQ3      1.7320508075688772
+#define L_SIDE   140.0
+#define MAX_N    64
+#define MAX_R    (3*MAX_N)
+
+
+typedef struct { double x, y, z; } Vec3;
+
+/* 锚点（三角坐标系理想位置） */
+static const Vec3 ANCHOR[3] = {
+    { -SQ3/2.0*L_SIDE,  0.0,          0.0 },   /* A */
+    {  0.0,            +L_SIDE/2.0,   0.0 },   /* B */
+    {  0.0,            -L_SIDE/2.0,   0.0 },   /* C */
+};
+
+/* 三角定位，与 GD32 Position_Calc 同公式 */
+static Vec3 trilat(double r1, double r2, double r3) {
+    Vec3 p;
+    double y = (r3*r3 - r2*r2) / (2.0*L_SIDE);
+    double x = (2.0*r1*r1 - r2*r2 - r3*r3 - L_SIDE*L_SIDE) / (2.0*SQ3*L_SIDE);
+    double z2 = r2*r2 - x*x - (y - L_SIDE/2.0)*(y - L_SIDE/2.0);
+    p.x = x; p.y = y; p.z = z2 > 0.0 ? sqrt(z2) : 0.0;
+    return p;
+}
+
+
+/* ------- 全局数据（由 calc_external_length 填入） ------- */
+static Vec3 Qs[MAX_N];   /* 机器人位置（已转到传感器坐标系：Qs = R^T·(Q-t)） */
+static Vec3 Sv[MAX_N];   /* 拉出长度 p1,p2,p3 */
+static int  NP = 0;
+
+/* 残差：每个点的位置差 P_j - Qs_j（3N 维） */
+static void residual(const double* e, double* f) {
+    for (int j = 0; j < NP; j++) {
+        Vec3 P = trilat(Sv[j].x + e[0], Sv[j].y + e[1], Sv[j].z + e[2]);
+        f[3*j+0] = P.x - Qs[j].x;
+        f[3*j+1] = P.y - Qs[j].y;
+        f[3*j+2] = P.z - Qs[j].z;
+    }
+}
+
+
+/* 3x3 高斯消元（部分主元） */
+static int solve3(double A[3][3], double b[3], double x[3]) {
+    double a[3][3], bb[3];
+    int i, j, r, col, piv;
+    for (i = 0; i < 3; i++) { for (j = 0; j < 3; j++) a[i][j] = A[i][j]; bb[i] = b[i]; }
+    for (col = 0; col < 3; col++) {
+        piv = col;
+        for (r = col+1; r < 3; r++) if (fabs(a[r][col]) > fabs(a[piv][col])) piv = r;
+        if (fabs(a[piv][col]) < 1e-15) return 0;
+        if (piv != col) {
+            for (j = 0; j < 3; j++) { double t = a[col][j]; a[col][j] = a[piv][j]; a[piv][j] = t; }
+            { double t = bb[col]; bb[col] = bb[piv]; bb[piv] = t; }
+        }
+        for (r = col+1; r < 3; r++) {
+            double fct = a[r][col] / a[col][col];
+            for (j = col; j < 3; j++) a[r][j] -= fct * a[col][j];
+            bb[r] -= fct * bb[col];
+        }
+    }
+    for (r = 2; r >= 0; r--) {
+        double s = bb[r];
+        for (j = r+1; j < 3; j++) s -= a[r][j] * x[j];
+        x[r] = s / a[r][r];
+    }
+    return 1;
+}
+
+/* Levenberg-Marquardt（3 未知量） */
+static void lm3(double* e) {
+    int m = 3*NP, i, j, k, iter;
+    double h[3] = {1e-3, 1e-3, 1e-3};
+    double f0[MAX_R], f[MAX_R], ftry[MAX_R];
+    double J[MAX_R][3], A[3][3], g[3], d[3], B[3][3], rhs[3];
+    double lambda = 1e-3, cost, cost_try;
+
+    residual(e, f0);
+    cost = 0; for (i = 0; i < m; i++) cost += f0[i]*f0[i];
+
+    for (iter = 0; iter < 100; iter++) {
+        for (j = 0; j < 3; j++) {
+            double ep[3] = { e[0], e[1], e[2] };
+            ep[j] += h[j];
+            residual(ep, f);
+            for (i = 0; i < m; i++) J[i][j] = (f[i] - f0[i]) / h[j];
+        }
+        for (i = 0; i < 3; i++) {
+            g[i] = 0;
+            for (j = 0; j < 3; j++) {
+                A[i][j] = 0;
+                for (k = 0; k < m; k++) A[i][j] += J[k][i] * J[k][j];
+            }
+            for (k = 0; k < m; k++) g[i] += J[k][i] * f0[k];
+        }
+        for (i = 0; i < 3; i++) {
+            for (j = 0; j < 3; j++) B[i][j] = A[i][j] + (i == j ? lambda*A[i][j] : 0.0);
+            rhs[i] = -g[i];
+        }
+        if (!solve3(B, rhs, d)) break;
+
+        double et[3] = { e[0]+d[0], e[1]+d[1], e[2]+d[2] };
+        residual(et, ftry);
+        cost_try = 0; for (i = 0; i < m; i++) cost_try += ftry[i]*ftry[i];
+
+        if (cost_try < cost) {
+            e[0] = et[0]; e[1] = et[1]; e[2] = et[2];
+            for (i = 0; i < m; i++) f0[i] = ftry[i];
+            lambda *= 0.1; cost = cost_try;
+            if (d[0]*d[0] + d[1]*d[1] + d[2]*d[2] < 1e-10) break;
+        } else {
+            lambda *= 10.0;
+            if (lambda > 1e12) break;
+        }
+    }
+}
+
+/* ===================================================================
+ *   TP 直接调用这个函数
+  *   robot_pos   : 输入，n 个点的机器人位置，已用手眼 R,t 转到传感器坐标系：
+ *                 Qs = R^T · (Q - t)   （不是机器人基座标）
+ *   sensor_len  : 输入，n 个点的三根线拉出长度 (p1,p2,p3) mm（不含外部线长）
+ *   n           : 输入，点数（>=4，建议 9）
+ *   e_init      : 输入，你手量的外部线长初值 (e1,e2,e3) mm（初始填入的三个外部线长值）
+ *   e_out       : 输出，标定后的外部线长 (e1,e2,e3) mm
+ *   rms_out     : 输出，残差 RMS mm（质检，应 < 1mm；可为 NULL）
+ * =================================================================== */
+int calc_external_length(const double robot_pos[][3],
+                         const double sensor_len[][3],
+                         int n,
+                         const double e_init[3],
+                         double e_out[3],
+                         double* rms_out) {
+    int i;
+    if (n < 4 || n > MAX_N) return -1;
+    NP = n;
+    for (i = 0; i < n; i++) {
+        Qs[i].x = robot_pos[i][0]; Qs[i].y = robot_pos[i][1]; Qs[i].z = robot_pos[i][2];
+        Sv[i].x = sensor_len[i][0]; Sv[i].y = sensor_len[i][1]; Sv[i].z = sensor_len[i][2];
+    }
+
+    double e[3] = { e_init[0], e_init[1], e_init[2] };
+    lm3(e);
+
+    double f[MAX_R];
+    residual(e, f);
+    double rms = 0;
+    int m = 3*n;
+    for (i = 0; i < m; i++) rms += f[i]*f[i];
+    rms = sqrt(rms / m);
+
+    e_out[0] = e[0]; e_out[1] = e[1]; e_out[2] = e[2];
+    if (rms_out) *rms_out = rms;
+    return 0;
+}
